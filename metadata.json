@@ -1,0 +1,6 @@
+{
+  "name": "Wayline",
+  "description": "Universal collaborative multi-stop trip planner with live Google Maps routing, along-the-way stop discovery, real place photos, flexible group expense splitting, and trip vault.",
+  "requestFramePermissions": ["geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
