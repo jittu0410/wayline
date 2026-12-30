@@ -25,6 +25,26 @@ export function formatMoney(amount: number, currency: string): string {
   }
 }
 
+export function roundCurrency(val: number): number {
+  return Math.round((Number.isFinite(val) ? val : 0) * 100) / 100;
+}
+
+/**
+ * Returns deduplicated valid participant IDs for an expense.
+ * If an older/corrupt record has duplicate IDs, prevents double-counting.
+ */
+export function getUniqueParticipants(expense: Pick<Expense, 'participants'>): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const id of expense.participants ?? []) {
+    if (id && !seen.has(id)) {
+      seen.add(id);
+      out.push(id);
+    }
+  }
+  return out;
+}
+
 /**
  * Computes exact per-traveller share map (Record<travellerId, owedAmount>)
  * for any expense supporting equal, exact, percent, and shares split modes
@@ -32,8 +52,10 @@ export function formatMoney(amount: number, currency: string): string {
  */
 export function computeExpenseShares(expense: Expense): Record<string, number> {
   const shares: Record<string, number> = {};
-  const ids = expense.participants.length > 0 ? expense.participants : [];
-  if (ids.length === 0 || expense.amount <= 0) return shares;
+  const ids = getUniqueParticipants(expense);
+  if (ids.length === 0 || !Number.isFinite(expense.amount) || expense.amount <= 0) {
+    return shares;
+  }
 
   if (expense.splitMode === 'equal') {
     const each = expense.amount / ids.length;
@@ -44,7 +66,7 @@ export function computeExpenseShares(expense: Expense): Record<string, number> {
   if (expense.splitMode === 'exact') {
     for (const id of ids) {
       const entry = expense.splits.find((s) => s.travellerId === id);
-      shares[id] = Math.max(0, entry?.value ?? 0);
+      shares[id] = Math.max(0, Number(entry?.value) || 0);
     }
     return shares;
   }
@@ -52,7 +74,7 @@ export function computeExpenseShares(expense: Expense): Record<string, number> {
   if (expense.splitMode === 'percent') {
     const totalPct = ids.reduce((acc, id) => {
       const entry = expense.splits.find((s) => s.travellerId === id);
-      return acc + Math.max(0, entry?.value ?? 0);
+      return acc + Math.max(0, Number(entry?.value) || 0);
     }, 0);
     if (totalPct <= 0) {
       const each = expense.amount / ids.length;
@@ -61,7 +83,7 @@ export function computeExpenseShares(expense: Expense): Record<string, number> {
     }
     for (const id of ids) {
       const entry = expense.splits.find((s) => s.travellerId === id);
-      shares[id] = (Math.max(0, entry?.value ?? 0) / totalPct) * expense.amount;
+      shares[id] = (Math.max(0, Number(entry?.value) || 0) / totalPct) * expense.amount;
     }
     return shares;
   }
@@ -69,7 +91,8 @@ export function computeExpenseShares(expense: Expense): Record<string, number> {
   // shares mode
   const totalShares = ids.reduce((acc, id) => {
     const entry = expense.splits.find((s) => s.travellerId === id);
-    return acc + Math.max(0, entry?.value ?? 1);
+    const val = entry?.value != null ? Math.max(0, Number(entry.value) || 0) : 1;
+    return acc + val;
   }, 0);
   if (totalShares <= 0) {
     const each = expense.amount / ids.length;
@@ -78,7 +101,8 @@ export function computeExpenseShares(expense: Expense): Record<string, number> {
   }
   for (const id of ids) {
     const entry = expense.splits.find((s) => s.travellerId === id);
-    shares[id] = (Math.max(0, entry?.value ?? 1) / totalShares) * expense.amount;
+    const val = entry?.value != null ? Math.max(0, Number(entry.value) || 0) : 1;
+    shares[id] = (val / totalShares) * expense.amount;
   }
   return shares;
 }
@@ -92,6 +116,7 @@ export interface TravellerBalance {
   settledOut: number;
   settledIn: number;
   net: number; // positive = owed money (creditor), negative = owes money (debtor)
+  transactionCount: number;
 }
 
 export function computeBalances(
@@ -110,12 +135,15 @@ export function computeBalances(
       settledOut: 0,
       settledIn: 0,
       net: 0,
+      transactionCount: 0,
     };
   }
 
   for (const e of expenses) {
+    const amount = Number.isFinite(e.amount) ? Math.max(0, e.amount) : 0;
     if (map[e.paidById]) {
-      map[e.paidById].paid += e.amount;
+      map[e.paidById].paid += amount;
+      map[e.paidById].transactionCount += 1;
     }
     const shares = computeExpenseShares(e);
     for (const [tid, amt] of Object.entries(shares)) {
@@ -126,14 +154,66 @@ export function computeBalances(
   }
 
   for (const s of settlements) {
-    if (map[s.fromId]) map[s.fromId].settledOut += s.amount;
-    if (map[s.toId]) map[s.toId].settledIn += s.amount;
+    const amount = Number.isFinite(s.amount) ? Math.max(0, s.amount) : 0;
+    if (s.fromId === s.toId) continue; // ignore self-transfers to prevent skew
+    if (map[s.fromId]) map[s.fromId].settledOut += amount;
+    if (map[s.toId]) map[s.toId].settledIn += amount;
   }
 
   return travellers.map((t) => {
     const b = map[t.id];
-    b.net = b.paid - b.owed + b.settledOut - b.settledIn;
+    b.paid = roundCurrency(b.paid);
+    b.owed = roundCurrency(b.owed);
+    b.settledOut = roundCurrency(b.settledOut);
+    b.settledIn = roundCurrency(b.settledIn);
+    b.net = roundCurrency(b.paid - b.owed + b.settledOut - b.settledIn);
     return b;
+  });
+}
+
+export interface IndividualTravellerSummary {
+  travellerId: string;
+  name: string;
+  color: string;
+  role: Traveller['role'];
+  totalPaid: number;
+  transactionCount: number;
+  totalShare: number;
+  settledOut: number;
+  settledIn: number;
+  net: number;
+  shareOfGroupPct: number;
+  categoryTotals: Record<ExpenseCategory, number>;
+}
+
+export function computeIndividualSummaries(
+  travellers: Traveller[],
+  expenses: Expense[],
+  balances: TravellerBalance[]
+): IndividualTravellerSummary[] {
+  const balanceById: Record<string, TravellerBalance> = {};
+  for (const b of balances) balanceById[b.travellerId] = b;
+
+  const groupTotal = expenses.reduce((s, e) => s + (Number.isFinite(e.amount) ? e.amount : 0), 0);
+
+  return travellers.map((t) => {
+    const ownedExpenses = expenses.filter((e) => e.paidById === t.id);
+    const bal = balanceById[t.id];
+    const totalPaid = roundCurrency(ownedExpenses.reduce((s, e) => s + e.amount, 0));
+    return {
+      travellerId: t.id,
+      name: t.name,
+      color: t.color,
+      role: t.role,
+      totalPaid,
+      transactionCount: ownedExpenses.length,
+      totalShare: bal?.owed ?? 0,
+      settledOut: bal?.settledOut ?? 0,
+      settledIn: bal?.settledIn ?? 0,
+      net: bal?.net ?? 0,
+      shareOfGroupPct: groupTotal > 0 ? Math.round((totalPaid / groupTotal) * 100) : 0,
+      categoryTotals: computeCategoryTotals(ownedExpenses),
+    };
   });
 }
 
@@ -174,7 +254,7 @@ export function simplifyDebts(balances: TravellerBalance[]): SuggestedTransfer[]
         fromName: d.name,
         toId: c.id,
         toName: c.name,
-        amount: Math.round(pay * 100) / 100,
+        amount: roundCurrency(pay),
       });
     }
     d.amount -= pay;
@@ -200,10 +280,21 @@ export function computeCategoryTotals(
   };
   for (const e of expenses) {
     if (e.category in totals) {
-      totals[e.category] += e.amount;
+      totals[e.category] = roundCurrency(totals[e.category] + (Number.isFinite(e.amount) ? e.amount : 0));
     }
   }
   return totals;
+}
+
+export function getExpenseBreakdownText(
+  expense: Expense,
+  nameById: Record<string, string>,
+  currency: string
+): string {
+  const shares = computeExpenseShares(expense);
+  return Object.entries(shares)
+    .map(([tid, amt]) => `${nameById[tid] ?? 'Traveller'}: ${formatMoney(amt, currency)}`)
+    .join(', ');
 }
 
 function escapeCsvCell(val: string | number | undefined): string {
@@ -240,7 +331,7 @@ export function downloadExpensesCsv(trip: Trip): void {
     trip.currency,
     nameById[e.paidById] ?? 'Unknown',
     e.splitMode,
-    e.participants.map((id) => nameById[id] ?? id).join('; '),
+    getUniqueParticipants(e).map((id) => nameById[id] ?? id).join('; '),
     e.notes ?? '',
   ]);
 
@@ -253,7 +344,7 @@ export function downloadTripJson(trip: Trip): void {
   triggerDownload(json, `${slugify(trip.name)}-backup.json`, 'application/json;charset=utf-8');
 }
 
-function slugify(text: string): string {
+export function slugify(text: string): string {
   return (
     text
       .toLowerCase()

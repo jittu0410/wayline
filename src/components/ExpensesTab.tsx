@@ -1,57 +1,74 @@
 import { useMemo, useState } from 'react';
-import { ArrowRight, Check, Download, Plus, Trash2, X } from 'lucide-react';
+import {
+  Download,
+  FileSpreadsheet,
+  FileText,
+  Paperclip,
+  Pencil,
+  Plus,
+  Search,
+  Trash2,
+  X,
+} from 'lucide-react';
 import {
   EXPENSE_CATEGORIES,
   type Expense,
-  type ExpenseCategory,
-  type SplitMode,
+  type ExpenseReceipt,
   type Trip,
 } from '../types/trip';
+import { downloadExpensesExcel } from '../utils/excelExport';
 import {
-  computeBalances,
   computeCategoryTotals,
-  downloadExpensesCsv,
   formatMoney,
-  getCurrencySymbol,
-  simplifyDebts,
+  getExpenseBreakdownText,
+  getUniqueParticipants,
+  roundCurrency,
 } from '../utils/finance';
-import { todayIso } from '../utils/storage';
+import { ExpenseFormModal } from './ExpenseFormModal';
 
 interface ExpensesTabProps {
   trip: Trip;
   onAddExpense: (expense: Omit<Expense, 'id' | 'createdAt'>) => void;
+  onUpdateExpense: (id: string, expense: Omit<Expense, 'id' | 'createdAt'>) => void;
   onDeleteExpense: (id: string) => void;
-  onRecordSettlement: (fromId: string, toId: string, amount: number, method: string) => void;
-  onUpdateBudget: (totalBudget: number) => void;
   onNotify: (msg: string) => void;
 }
+
+type SortKey = 'newest' | 'oldest' | 'amount_desc' | 'day_asc';
 
 export function ExpensesTab({
   trip,
   onAddExpense,
+  onUpdateExpense,
   onDeleteExpense,
-  onRecordSettlement,
-  onUpdateBudget,
   onNotify,
 }: ExpensesTabProps) {
-  const [showAdd, setShowAdd] = useState(false);
-  const [editingBudget, setEditingBudget] = useState(false);
-  const [budgetDraft, setBudgetDraft] = useState(String(trip.totalBudget || ''));
-  const [categoryFilter, setCategoryFilter] = useState<string>('all');
-
-  // Form state
-  const [title, setTitle] = useState('');
-  const [amount, setAmount] = useState('');
-  const [category, setCategory] = useState<ExpenseCategory>('food');
-  const [paidById, setPaidById] = useState(trip.travellers[0]?.id ?? '');
-  const [date, setDate] = useState(todayIso());
-  const [day, setDay] = useState(1);
-  const [splitMode, setSplitMode] = useState<SplitMode>('equal');
-  const [participants, setParticipants] = useState<string[]>(
-    trip.travellers.map((t) => t.id)
+  // Always select a specific traveller (defaults to the first traveller in the trip)
+  const [selectedView, setSelectedView] = useState<string>(
+    trip.travellers[0]?.id ?? ''
   );
-  const [customSplitVals, setCustomSplitVals] = useState<Record<string, string>>({});
-  const [notes, setNotes] = useState('');
+
+  // Ledger filters & sort
+  const [searchQuery, setSearchQuery] = useState('');
+  const [categoryFilter, setCategoryFilter] = useState<string>('all');
+  const [dayFilter, setDayFilter] = useState<string>('all');
+  const [sortBy, setSortBy] = useState<SortKey>('newest');
+  const [expandedExpenseId, setExpandedExpenseId] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+
+  // Modals
+  const [modalOpen, setModalOpen] = useState(false);
+  const [editingExpense, setEditingExpense] = useState<Expense | null>(null);
+  const [previewReceipt, setPreviewReceipt] = useState<{
+    title: string;
+    receipt: ExpenseReceipt;
+  } | null>(null);
+  const [exportingExcel, setExportingExcel] = useState(false);
+
+  // Keep activeTravellerId valid if travellers change
+  const activeTravellerId = trip.travellers.some((t) => t.id === selectedView)
+    ? selectedView
+    : trip.travellers[0]?.id ?? '';
 
   const nameById = useMemo(() => {
     const rec: Record<string, string> = {};
@@ -59,79 +76,151 @@ export function ExpensesTab({
     return rec;
   }, [trip.travellers]);
 
-  const totalSpent = useMemo(
-    () => trip.expenses.reduce((s, e) => s + e.amount, 0),
+  const colorById = useMemo(() => {
+    const rec: Record<string, string> = {};
+    trip.travellers.forEach((t) => (rec[t.id] = t.color));
+    return rec;
+  }, [trip.travellers]);
+
+  // Individual spending stats computed strictly from actual recorded transactions
+  const individualSpending = useMemo(() => {
+    return trip.travellers.map((t) => {
+      const owned = trip.expenses.filter((e) => e.paidById === t.id);
+      const totalPaid = roundCurrency(
+        owned.reduce((sum, e) => sum + (Number.isFinite(e.amount) ? e.amount : 0), 0)
+      );
+      return {
+        travellerId: t.id,
+        name: t.name,
+        color: t.color,
+        totalPaid,
+        transactionCount: owned.length,
+        categoryTotals: computeCategoryTotals(owned),
+      };
+    });
+  }, [trip.travellers, trip.expenses]);
+
+  const activeSummary = useMemo(
+    () =>
+      individualSpending.find((s) => s.travellerId === activeTravellerId) ??
+      individualSpending[0] ??
+      null,
+    [activeTravellerId, individualSpending]
+  );
+
+  // Combined trip expenditure = sum of every traveller's recorded expenses
+  const totalTripExpenditure = useMemo(
+    () =>
+      roundCurrency(
+        trip.expenses.reduce(
+          (sum, e) => sum + (Number.isFinite(e.amount) ? e.amount : 0),
+          0
+        )
+      ),
     [trip.expenses]
   );
-  const equalPerHead =
-    trip.travellers.length > 0 ? totalSpent / trip.travellers.length : 0;
-  const remaining = trip.totalBudget > 0 ? trip.totalBudget - totalSpent : 0;
 
-  const balances = useMemo(
-    () => computeBalances(trip.travellers, trip.expenses, trip.settlements),
-    [trip.travellers, trip.expenses, trip.settlements]
-  );
-  const transfers = useMemo(() => simplifyDebts(balances), [balances]);
-  const catTotals = useMemo(
-    () => computeCategoryTotals(trip.expenses),
-    [trip.expenses]
-  );
+  const activeCatTotals = activeSummary
+    ? activeSummary.categoryTotals
+    : computeCategoryTotals([]);
+  const activeCatDenominator = activeSummary ? activeSummary.totalPaid : 0;
 
-  const filteredExpenses = useMemo(() => {
-    const list =
-      categoryFilter === 'all'
-        ? trip.expenses
-        : trip.expenses.filter((e) => e.category === categoryFilter);
-    return [...list].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-  }, [trip.expenses, categoryFilter]);
-
-  const toggleParticipant = (id: string) => {
-    setParticipants((prev) =>
-      prev.includes(id)
-        ? prev.length > 1
-          ? prev.filter((p) => p !== id)
-          : prev
-        : [...prev, id]
-    );
-  };
-
-  const handleSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    const numAmt = Number(amount);
-    if (!title.trim() || !Number.isFinite(numAmt) || numAmt <= 0) return;
-
-    const payer = paidById || trip.travellers[0]?.id;
-    if (!payer) return;
-
-    const splits = participants.map((id) => ({
-      travellerId: id,
-      value: Number(customSplitVals[id]) || (splitMode === 'shares' ? 1 : 0),
-    }));
-
-    onAddExpense({
-      title: title.trim(),
-      amount: numAmt,
-      category,
-      paidById: payer,
-      date,
-      day,
-      splitMode,
-      participants,
-      splits,
-      notes: notes.trim() || undefined,
+  const scopedExpenses = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    const list = trip.expenses.filter((e) => {
+      if (categoryFilter !== 'all' && e.category !== categoryFilter) return false;
+      if (dayFilter !== 'all' && String(e.day ?? '') !== dayFilter) return false;
+      if (q) {
+        const payer = (nameById[e.paidById] ?? '').toLowerCase();
+        const titleMatch = e.title.toLowerCase().includes(q);
+        const notesMatch = (e.notes ?? '').toLowerCase().includes(q);
+        const payerMatch = payer.includes(q);
+        if (!titleMatch && !notesMatch && !payerMatch) return false;
+      }
+      return true;
     });
 
-    setTitle('');
-    setAmount('');
-    setNotes('');
-    setCustomSplitVals({});
-    setSplitMode('equal');
-    setParticipants(trip.travellers.map((t) => t.id));
-    setShowAdd(false);
+    return [...list].sort((a, b) => {
+      if (sortBy === 'oldest') return a.createdAt.localeCompare(b.createdAt);
+      if (sortBy === 'amount_desc') return b.amount - a.amount;
+      if (sortBy === 'day_asc') {
+        const dDiff = (a.day ?? 999) - (b.day ?? 999);
+        if (dDiff !== 0) return dDiff;
+        return a.date.localeCompare(b.date);
+      }
+      return b.createdAt.localeCompare(a.createdAt);
+    });
+  }, [trip.expenses, categoryFilter, dayFilter, searchQuery, sortBy, nameById]);
+
+  const filteredSum = useMemo(
+    () => roundCurrency(scopedExpenses.reduce((s, e) => s + e.amount, 0)),
+    [scopedExpenses]
+  );
+
+  // Individual Expense Breakdown matrix (pure spending contribution, no settlement fields)
+  const breakdownExpenses = useMemo(() => {
+    return [...trip.expenses].sort((a, b) => {
+      const dayDiff = (a.day ?? 999) - (b.day ?? 999);
+      if (dayDiff !== 0) return dayDiff;
+      const dateDiff = a.date.localeCompare(b.date);
+      if (dateDiff !== 0) return dateDiff;
+      return a.createdAt.localeCompare(b.createdAt);
+    });
+  }, [trip.expenses]);
+
+  const breakdownTotalsByTraveller = useMemo(() => {
+    const totals: Record<string, number> = {};
+    for (const t of trip.travellers) {
+      totals[t.id] = 0;
+    }
+    for (const exp of breakdownExpenses) {
+      if (exp.paidById in totals) {
+        totals[exp.paidById] = roundCurrency(
+          totals[exp.paidById] + (Number.isFinite(exp.amount) ? exp.amount : 0)
+        );
+      }
+    }
+    return totals;
+  }, [trip.travellers, breakdownExpenses]);
+
+  const breakdownGrandTotal = useMemo(
+    () =>
+      roundCurrency(
+        trip.travellers.reduce(
+          (sum, t) => sum + (breakdownTotalsByTraveller[t.id] ?? 0),
+          0
+        )
+      ),
+    [trip.travellers, breakdownTotalsByTraveller]
+  );
+
+  const openLogModal = (preferredPayerId?: string) => {
+    setEditingExpense(null);
+    if (preferredPayerId && trip.travellers.some((t) => t.id === preferredPayerId)) {
+      setSelectedView(preferredPayerId);
+    }
+    setModalOpen(true);
   };
 
-  const pctUsed =
-    trip.totalBudget > 0 ? Math.min(100, Math.round((totalSpent / trip.totalBudget) * 100)) : 0;
+  const openEditModal = (exp: Expense) => {
+    setEditingExpense(exp);
+    setModalOpen(true);
+  };
+
+  const handleExportExcel = async () => {
+    if (exportingExcel) return;
+    setExportingExcel(true);
+    try {
+      await downloadExpensesExcel(trip);
+      onNotify('Downloaded Excel expense workbook (.xlsx)');
+    } catch {
+      onNotify('Could not generate Excel workbook. Please try again.');
+    } finally {
+      setExportingExcel(false);
+    }
+  };
+
+  const defaultModalPayer = activeTravellerId || trip.travellers[0]?.id;
 
   return (
     <div className="space-y-6">
@@ -139,561 +228,728 @@ export function ExpensesTab({
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <h2 className="text-2xl font-bold text-slate-900">
-            Expenses &amp; smart splits
+            Expenses
           </h2>
           <p className="text-sm text-slate-500 mt-0.5">
-            Split any bill across any subset of travellers using equal, exact, percentage, or share weights.
+            Select any traveller to record or inspect their expenses inside one shared trip ledger.
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <button
+          type="button"
+          disabled={exportingExcel}
+          onClick={() => void handleExportExcel()}
+          className="inline-flex items-center gap-1.5 px-3.5 py-2 border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-60 text-slate-800 text-xs font-medium rounded-lg cursor-pointer"
+        >
+          <FileSpreadsheet className="w-3.5 h-3.5 text-teal-700" />
+          {exportingExcel ? 'Building Excel…' : 'Export Excel'}
+        </button>
+      </div>
+
+      {/* Prominent Total Trip Expenditure Summary Card (Always Visible) */}
+      <section className="bg-slate-900 text-white rounded-2xl p-5 sm:p-6 flex flex-wrap items-center justify-between gap-4 shadow-sm">
+        <div>
+          <p className="text-[11px] font-semibold tracking-wider uppercase text-teal-300">
+            TOTAL TRIP EXPENDITURE
+          </p>
+          <p className="text-3xl sm:text-4xl font-bold font-mono tabular-nums mt-1">
+            {formatMoney(totalTripExpenditure, trip.currency)}
+          </p>
+          <p className="text-xs text-slate-300 mt-1.5 tabular-nums">
+            {trip.expenses.length} recorded transaction
+            {trip.expenses.length === 1 ? '' : 's'} across {trip.travellers.length}{' '}
+            traveller{trip.travellers.length === 1 ? '' : 's'}
+          </p>
+        </div>
+
+        {activeSummary && (
           <button
             type="button"
-            onClick={() => {
-              downloadExpensesCsv(trip);
-              onNotify('Downloaded expenses CSV');
-            }}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 border border-slate-200 bg-white hover:bg-slate-50 text-slate-800 text-xs font-medium rounded-lg cursor-pointer"
+            onClick={() => openLogModal(activeSummary.travellerId)}
+            className="inline-flex items-center gap-1.5 px-4 py-2.5 bg-teal-600 hover:bg-teal-500 text-white text-xs sm:text-sm font-semibold rounded-lg cursor-pointer transition-colors shrink-0"
           >
-            <Download className="w-3.5 h-3.5" />
-            Export CSV
+            <Plus className="w-4 h-4" />
+            Log expense for {activeSummary.name}
           </button>
-          <button
-            type="button"
-            onClick={() => {
-              setPaidById(trip.travellers[0]?.id ?? '');
-              setParticipants(trip.travellers.map((t) => t.id));
-              setShowAdd(true);
-            }}
-            className="inline-flex items-center gap-1.5 px-4 py-2 bg-teal-700 hover:bg-teal-800 text-white text-xs font-medium rounded-lg cursor-pointer"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            Log expense
-          </button>
-        </div>
-      </div>
-
-      {/* KPI Strip */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="bg-white border border-slate-200 rounded-xl p-4">
-          <p className="text-xs text-slate-500">Total spent</p>
-          <p className="text-2xl font-bold font-mono tabular-nums text-slate-900 mt-1">
-            {formatMoney(totalSpent, trip.currency)}
-          </p>
-          <p className="text-[11px] text-slate-500 mt-1 tabular-nums">
-            {trip.expenses.length} bill{trip.expenses.length === 1 ? '' : 's'} recorded
-          </p>
-        </div>
-
-        <div className="bg-white border border-slate-200 rounded-xl p-4">
-          <p className="text-xs text-slate-500">Avg. per traveller</p>
-          <p className="text-2xl font-bold font-mono tabular-nums text-slate-900 mt-1">
-            {formatMoney(equalPerHead, trip.currency)}
-          </p>
-          <p className="text-[11px] text-slate-500 mt-1 tabular-nums">
-            Across {trip.travellers.length} people
-          </p>
-        </div>
-
-        <div className="bg-white border border-slate-200 rounded-xl p-4">
-          <div className="flex items-center justify-between">
-            <p className="text-xs text-slate-500">Group budget</p>
-            <button
-              type="button"
-              onClick={() => {
-                setBudgetDraft(String(trip.totalBudget || ''));
-                setEditingBudget((v) => !v);
-              }}
-              className="text-[11px] text-teal-700 hover:underline cursor-pointer"
-            >
-              {editingBudget ? 'Cancel' : 'Edit'}
-            </button>
-          </div>
-          {editingBudget ? (
-            <form
-              className="flex gap-1.5 mt-1"
-              onSubmit={(e) => {
-                e.preventDefault();
-                onUpdateBudget(Math.max(0, Number(budgetDraft) || 0));
-                setEditingBudget(false);
-              }}
-            >
-              <input
-                type="number"
-                min="0"
-                value={budgetDraft}
-                onChange={(e) => setBudgetDraft(e.target.value)}
-                className="w-full h-8 px-2 border border-slate-200 rounded text-xs font-mono tabular-nums"
-              />
-              <button
-                type="submit"
-                className="px-2.5 h-8 bg-slate-900 text-white rounded text-xs cursor-pointer"
-              >
-                Save
-              </button>
-            </form>
-          ) : (
-            <>
-              <p className="text-2xl font-bold font-mono tabular-nums text-slate-900 mt-1">
-                {trip.totalBudget > 0 ? formatMoney(trip.totalBudget, trip.currency) : 'Not set'}
-              </p>
-              {trip.totalBudget > 0 && (
-                <div className="mt-2 h-1.5 bg-slate-100 rounded-full overflow-hidden">
-                  <div
-                    className={`h-full rounded-full ${
-                      totalSpent > trip.totalBudget ? 'bg-rose-600' : 'bg-teal-700'
-                    }`}
-                    style={{ width: `${pctUsed}%` }}
-                  />
-                </div>
-              )}
-            </>
-          )}
-        </div>
-
-        <div className="bg-white border border-slate-200 rounded-xl p-4">
-          <p className="text-xs text-slate-500">
-            {trip.totalBudget > 0 && remaining < 0 ? 'Over budget by' : 'Remaining budget'}
-          </p>
-          <p
-            className={`text-2xl font-bold font-mono tabular-nums mt-1 ${
-              trip.totalBudget > 0 && remaining < 0 ? 'text-rose-600' : 'text-teal-700'
-            }`}
-          >
-            {trip.totalBudget > 0
-              ? formatMoney(Math.abs(remaining), trip.currency)
-              : '—'}
-          </p>
-          <p className="text-[11px] text-slate-500 mt-1">
-            {transfers.length === 0
-              ? 'All settled up'
-              : `${transfers.length} transfer${transfers.length === 1 ? '' : 's'} to settle`}
-          </p>
-        </div>
-      </div>
-
-      {/* Balances + Minimum-Transfer Debt Simplifier */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        <section className="lg:col-span-7 bg-white border border-slate-200 rounded-xl p-5 space-y-4">
-          <div>
-            <h3 className="text-base font-bold text-slate-900">
-              Minimum-transfer settlement plan
-            </h3>
-            <p className="text-xs text-slate-500 mt-0.5">
-              Automatically simplifies messy group IOUs into the fewest payments possible.
-            </p>
-          </div>
-
-          {transfers.length === 0 ? (
-            <div className="py-6 text-center text-sm text-slate-500 border border-dashed border-slate-200 rounded-lg">
-              {trip.expenses.length === 0
-                ? 'Log your first group bill to calculate who owes whom.'
-                : 'Everyone is completely settled up.'}
-            </div>
-          ) : (
-            <div className="divide-y divide-slate-100">
-              {transfers.map((tr) => (
-                <div
-                  key={`${tr.fromId}-${tr.toId}`}
-                  className="py-3 flex flex-wrap items-center justify-between gap-3"
-                >
-                  <div className="flex items-center gap-2 text-sm">
-                    <span className="font-semibold text-slate-900">{tr.fromName}</span>
-                    <ArrowRight className="w-3.5 h-3.5 text-slate-400" />
-                    <span className="font-semibold text-slate-900">{tr.toName}</span>
-                  </div>
-                  <div className="flex items-center gap-3">
-                    <span className="font-mono font-bold tabular-nums text-slate-900">
-                      {formatMoney(tr.amount, trip.currency)}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onRecordSettlement(tr.fromId, tr.toId, tr.amount, 'UPI / Transfer');
-                        onNotify(`Marked ${tr.fromName} → ${tr.toName} as settled`);
-                      }}
-                      className="inline-flex items-center gap-1 px-3 py-1.5 bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium rounded-md cursor-pointer"
-                    >
-                      <Check className="w-3 h-3" />
-                      Settle
-                    </button>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-
-          <div className="pt-3 border-t border-slate-100">
-            <h4 className="text-xs font-semibold text-slate-600 mb-2">
-              Individual balances
-            </h4>
-            <div className="overflow-x-auto">
-              <table className="w-full text-xs">
-                <thead>
-                  <tr className="text-left text-slate-500 border-b border-slate-100">
-                    <th className="py-2 font-medium">Traveller</th>
-                    <th className="py-2 font-medium text-right">Paid</th>
-                    <th className="py-2 font-medium text-right">Share</th>
-                    <th className="py-2 font-medium text-right">Net</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {balances.map((b) => (
-                    <tr key={b.travellerId}>
-                      <td className="py-2 font-medium text-slate-900">{b.name}</td>
-                      <td className="py-2 text-right font-mono tabular-nums text-slate-600">
-                        {formatMoney(b.paid, trip.currency)}
-                      </td>
-                      <td className="py-2 text-right font-mono tabular-nums text-slate-600">
-                        {formatMoney(b.owed, trip.currency)}
-                      </td>
-                      <td
-                        className={`py-2 text-right font-mono font-semibold tabular-nums ${
-                          b.net > 0.5
-                            ? 'text-teal-700'
-                            : b.net < -0.5
-                            ? 'text-rose-600'
-                            : 'text-slate-500'
-                        }`}
-                      >
-                        {b.net > 0.5 ? '+' : ''}
-                        {formatMoney(b.net, trip.currency)}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        </section>
-
-        {/* Category breakdown */}
-        <section className="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-5 space-y-4">
-          <h3 className="text-base font-bold text-slate-900">Spending by category</h3>
-          <div className="space-y-3">
-            {EXPENSE_CATEGORIES.map((cat) => {
-              const spent = catTotals[cat.key];
-              const pct = totalSpent > 0 ? Math.round((spent / totalSpent) * 100) : 0;
-              return (
-                <div key={cat.key}>
-                  <div className="flex items-center justify-between text-xs mb-1">
-                    <span className="text-slate-700 font-medium">{cat.label}</span>
-                    <span className="font-mono tabular-nums text-slate-900">
-                      {formatMoney(spent, trip.currency)}{' '}
-                      <span className="text-slate-400">({pct}%)</span>
-                    </span>
-                  </div>
-                  <div className="h-1.5 bg-slate-100 rounded-full overflow-hidden">
-                    <div
-                      className="h-full bg-teal-700 rounded-full transition-all"
-                      style={{ width: `${pct}%` }}
-                    />
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        </section>
-      </div>
-
-      {/* Expense Ledger Table */}
-      <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-        <div className="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
-          <h3 className="text-base font-bold text-slate-900">Expense ledger</h3>
-          <select
-            value={categoryFilter}
-            onChange={(e) => setCategoryFilter(e.target.value)}
-            className="h-8 px-2.5 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-800 focus:outline-none focus:border-teal-600"
-          >
-            <option value="all">All categories</option>
-            {EXPENSE_CATEGORIES.map((c) => (
-              <option key={c.key} value={c.key}>
-                {c.label}
-              </option>
-            ))}
-          </select>
-        </div>
-
-        {filteredExpenses.length === 0 ? (
-          <div className="p-10 text-center text-sm text-slate-500">
-            No expenses logged yet. Click <strong>Log expense</strong> to add hotels, fuel, food, or tickets.
-          </div>
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-sm">
-              <thead>
-                <tr className="text-left text-xs text-slate-500 border-b border-slate-100 bg-slate-50/70">
-                  <th className="py-2.5 px-5 font-medium">Expense</th>
-                  <th className="py-2.5 px-3 font-medium">Paid by</th>
-                  <th className="py-2.5 px-3 font-medium">Split</th>
-                  <th className="py-2.5 px-3 font-medium text-right">Amount</th>
-                  <th className="py-2.5 px-4 font-medium w-10" />
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {filteredExpenses.map((e) => (
-                  <tr key={e.id} className="hover:bg-slate-50/70">
-                    <td className="py-3 px-5">
-                      <p className="font-medium text-slate-900">{e.title}</p>
-                      <p className="text-xs text-slate-500 mt-0.5">
-                        {EXPENSE_CATEGORIES.find((c) => c.key === e.category)?.label}
-                        {e.day ? ` · Day ${e.day}` : ''} · {e.date}
-                      </p>
-                    </td>
-                    <td className="py-3 px-3 text-slate-700">
-                      {nameById[e.paidById] ?? 'Unknown'}
-                    </td>
-                    <td className="py-3 px-3 text-xs text-slate-500 capitalize">
-                      {e.splitMode} · {e.participants.length} people
-                    </td>
-                    <td className="py-3 px-3 text-right font-mono font-semibold tabular-nums text-slate-900">
-                      {formatMoney(e.amount, trip.currency)}
-                    </td>
-                    <td className="py-3 px-4 text-right">
-                      <button
-                        type="button"
-                        onClick={() => onDeleteExpense(e.id)}
-                        aria-label={`Delete ${e.title}`}
-                        className="text-slate-400 hover:text-rose-600 cursor-pointer"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
         )}
       </section>
 
-      {/* Log Expense Modal */}
-      {showAdd && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/45 backdrop-blur-[2px]">
-          <div className="bg-white border border-slate-200 rounded-2xl shadow-2xl w-full max-w-lg max-h-[90vh] flex flex-col overflow-hidden">
-            <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between">
-              <h3 className="text-base font-bold text-slate-900">Log group expense</h3>
+      {/* Individual Traveller Selection Tabs (No "All Expenses") */}
+      {trip.travellers.length === 0 ? (
+        <div className="bg-white border border-dashed border-slate-300 rounded-xl p-8 text-center text-sm text-slate-500">
+          Add travellers in the Crew tab to start logging individual expenses.
+        </div>
+      ) : (
+        <div className="flex items-center gap-2 overflow-x-auto thin-scroll pb-1 -mx-1 px-1">
+          {individualSpending.map((s) => {
+            const active = activeTravellerId === s.travellerId;
+            return (
               <button
+                key={s.travellerId}
                 type="button"
-                onClick={() => setShowAdd(false)}
-                className="p-1 text-slate-400 hover:text-slate-900 cursor-pointer"
+                onClick={() => setSelectedView(s.travellerId)}
+                className={`shrink-0 inline-flex items-center gap-2.5 px-4 py-2.5 rounded-xl border text-left transition-colors cursor-pointer ${
+                  active
+                    ? 'bg-teal-700 text-white border-teal-700 shadow-sm'
+                    : 'bg-white text-slate-700 border-slate-200 hover:border-teal-400'
+                }`}
               >
-                <X className="w-4 h-4" />
+                <span
+                  className="w-2.5 h-2.5 rounded-full shrink-0 border border-white/40"
+                  style={{ backgroundColor: active ? '#FFFFFF' : s.color }}
+                />
+                <div>
+                  <p className="text-xs font-semibold leading-tight max-w-[150px] truncate">
+                    {s.name}
+                  </p>
+                  <p
+                    className={`text-[11px] font-mono tabular-nums leading-tight mt-0.5 ${
+                      active ? 'text-teal-100' : 'text-slate-500'
+                    }`}
+                  >
+                    {formatMoney(s.totalPaid, trip.currency)} · {s.transactionCount}
+                  </p>
+                </div>
               </button>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Selected Traveller Personal Spending & Category Breakdown */}
+      {activeSummary && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          <section className="lg:col-span-5 bg-white border border-teal-200 rounded-xl p-5 flex flex-col justify-between gap-5">
+            <div className="space-y-2">
+              <div className="flex items-center gap-2 text-xs font-semibold text-slate-600">
+                <span
+                  className="w-2.5 h-2.5 rounded-full shrink-0"
+                  style={{ backgroundColor: activeSummary.color }}
+                />
+                <span>{activeSummary.name}&apos;s personal spending</span>
+              </div>
+              <p className="text-3xl font-bold font-mono tabular-nums text-slate-900">
+                {formatMoney(activeSummary.totalPaid, trip.currency)}
+              </p>
+              <p className="text-xs text-slate-500 tabular-nums">
+                {activeSummary.transactionCount} transaction
+                {activeSummary.transactionCount === 1 ? '' : 's'} paid by {activeSummary.name}
+              </p>
             </div>
 
-            <form
-              onSubmit={handleSubmit}
-              className="p-6 overflow-y-auto thin-scroll space-y-4"
+            <button
+              type="button"
+              onClick={() => openLogModal(activeSummary.travellerId)}
+              className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2.5 bg-teal-700 hover:bg-teal-800 text-white text-xs font-semibold rounded-lg cursor-pointer transition-colors"
             >
-              <div>
-                <label className="block text-xs font-medium text-slate-600 mb-1">
-                  Description *
-                </label>
-                <input
-                  type="text"
-                  required
-                  value={title}
-                  onChange={(e) => setTitle(e.target.value)}
-                  placeholder="e.g., Highway dinner, Hotel check-in, Fuel refill"
-                  className="w-full h-10 px-3 border border-slate-200 rounded-lg text-sm focus:outline-none focus:border-teal-600"
-                />
-              </div>
+              <Plus className="w-4 h-4" />
+              Log expense for {activeSummary.name}
+            </button>
+          </section>
 
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-medium text-slate-600 mb-1">
-                    Amount ({getCurrencySymbol(trip.currency)}) *
-                  </label>
-                  <input
-                    type="number"
-                    required
-                    min="0.01"
-                    step="any"
-                    value={amount}
-                    onChange={(e) => setAmount(e.target.value)}
-                    placeholder="0"
-                    className="w-full h-10 px-3 border border-slate-200 rounded-lg text-sm font-mono tabular-nums focus:outline-none focus:border-teal-600"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-xs font-medium text-slate-600 mb-1">
-                    Category
-                  </label>
-                  <select
-                    value={category}
-                    onChange={(e) => setCategory(e.target.value as ExpenseCategory)}
-                    className="w-full h-10 px-2.5 bg-white border border-slate-200 rounded-lg text-sm focus:outline-none focus:border-teal-600"
-                  >
-                    {EXPENSE_CATEGORIES.map((c) => (
-                      <option key={c.key} value={c.key}>
-                        {c.label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-3 gap-3">
-                <div>
-                  <label className="block text-xs font-medium text-slate-600 mb-1">
-                    Paid by
-                  </label>
-                  <select
-                    value={paidById}
-                    onChange={(e) => setPaidById(e.target.value)}
-                    className="w-full h-9 px-2 bg-white border border-slate-200 rounded-lg text-xs focus:outline-none focus:border-teal-600"
-                  >
-                    {trip.travellers.map((t) => (
-                      <option key={t.id} value={t.id}>
-                        {t.name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-600 mb-1">
-                    Day
-                  </label>
-                  <select
-                    value={day}
-                    onChange={(e) => setDay(Number(e.target.value))}
-                    className="w-full h-9 px-2 bg-white border border-slate-200 rounded-lg text-xs focus:outline-none focus:border-teal-600"
-                  >
-                    {Array.from({ length: trip.totalDays }, (_, i) => i + 1).map((d) => (
-                      <option key={d} value={d}>
-                        Day {d}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-600 mb-1">
-                    Date
-                  </label>
-                  <input
-                    type="date"
-                    value={date}
-                    onChange={(e) => setDate(e.target.value)}
-                    className="w-full h-9 px-2 border border-slate-200 rounded-lg text-xs font-mono focus:outline-none focus:border-teal-600"
-                  />
-                </div>
-              </div>
-
-              {/* Split mode */}
-              <div>
-                <label className="block text-xs font-medium text-slate-600 mb-1.5">
-                  How should this be split?
-                </label>
-                <div className="grid grid-cols-4 gap-1 p-1 bg-slate-100 rounded-lg">
-                  {(['equal', 'exact', 'percent', 'shares'] as SplitMode[]).map((mode) => (
-                    <button
-                      key={mode}
-                      type="button"
-                      onClick={() => setSplitMode(mode)}
-                      className={`py-1.5 text-xs font-medium rounded-md capitalize cursor-pointer ${
-                        splitMode === mode
-                          ? 'bg-white text-slate-900 shadow-sm'
-                          : 'text-slate-600 hover:text-slate-900'
-                      }`}
-                    >
-                      {mode}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              {/* Subset participant selector */}
-              <div>
-                <div className="flex items-center justify-between mb-1.5">
-                  <label className="text-xs font-medium text-slate-600">
-                    Split between ({participants.length}/{trip.travellers.length})
-                  </label>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setParticipants(trip.travellers.map((t) => t.id))
-                    }
-                    className="text-[11px] text-teal-700 hover:underline cursor-pointer"
-                  >
-                    Select all
-                  </button>
-                </div>
-                <div className="space-y-1.5 max-h-48 overflow-y-auto thin-scroll border border-slate-200 rounded-lg p-2">
-                  {trip.travellers.map((t) => {
-                    const checked = participants.includes(t.id);
-                    return (
+          <section className="lg:col-span-7 bg-white border border-slate-200 rounded-xl p-5 space-y-3">
+            <h3 className="text-base font-bold text-slate-900">
+              {activeSummary.name}&apos;s spending by category
+            </h3>
+            <div className="space-y-2.5">
+              {EXPENSE_CATEGORIES.map((cat) => {
+                const spent = activeCatTotals[cat.key];
+                const pct =
+                  activeCatDenominator > 0
+                    ? Math.round((spent / activeCatDenominator) * 100)
+                    : 0;
+                return (
+                  <div key={cat.key}>
+                    <div className="flex items-center justify-between text-xs mb-1">
+                      <span className="text-slate-700 font-medium">{cat.label}</span>
+                      <span className="font-mono tabular-nums text-slate-900">
+                        {formatMoney(spent, trip.currency)}{' '}
+                        <span className="text-slate-400">({pct}%)</span>
+                      </span>
+                    </div>
+                    <div className="h-1.5 bg-slate-100 rounded-full overflow-hidden">
                       <div
-                        key={t.id}
-                        className="flex items-center justify-between gap-2 px-2 py-1.5 rounded hover:bg-slate-50"
-                      >
-                        <label className="flex items-center gap-2 text-xs text-slate-800 cursor-pointer">
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={() => toggleParticipant(t.id)}
-                            className="accent-teal-700"
-                          />
-                          {t.name}
-                        </label>
-                        {checked && splitMode !== 'equal' && (
-                          <input
-                            type="number"
-                            min="0"
-                            step="any"
-                            placeholder={
-                              splitMode === 'percent'
-                                ? '%'
-                                : splitMode === 'shares'
-                                ? '1'
-                                : getCurrencySymbol(trip.currency)
-                            }
-                            value={customSplitVals[t.id] ?? ''}
-                            onChange={(e) =>
-                              setCustomSplitVals((prev) => ({
-                                ...prev,
-                                [t.id]: e.target.value,
-                              }))
-                            }
-                            className="w-24 h-7 px-2 border border-slate-200 rounded text-xs font-mono text-right tabular-nums"
-                          />
-                        )}
-                      </div>
+                        className="h-full rounded-full transition-all"
+                        style={{
+                          width: `${pct}%`,
+                          backgroundColor: activeSummary.color,
+                        }}
+                      />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+        </div>
+      )}
+
+      {/* Individual Expense Breakdown (Pure Spending Contribution Matrix) */}
+      <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+        <div className="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 className="text-base font-bold text-slate-900">
+              Individual Expense Breakdown
+            </h3>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Spending contribution by traveller — each expense is listed exclusively under the person who paid. Click a traveller&apos;s name to view their expense history.
+            </p>
+          </div>
+          <div className="text-left sm:text-right bg-slate-50 border border-slate-200 rounded-lg px-3.5 py-2 shrink-0">
+            <p className="text-[11px] text-slate-500 leading-tight">
+              Overall group expenditure
+            </p>
+            <p className="text-lg font-bold font-mono tabular-nums text-slate-900 leading-tight mt-0.5">
+              {formatMoney(breakdownGrandTotal, trip.currency)}
+            </p>
+          </div>
+        </div>
+
+        {trip.travellers.length === 0 ? (
+          <div className="p-8 text-center text-sm text-slate-500">
+            Add travellers in the Crew tab to build the breakdown table.
+          </div>
+        ) : breakdownExpenses.length === 0 ? (
+          <div className="p-8 text-center space-y-3">
+            <p className="text-sm text-slate-500">
+              No expenses recorded yet. Each expense you log will appear here under the traveller who paid.
+            </p>
+            {activeSummary && (
+              <button
+                type="button"
+                onClick={() => openLogModal(activeSummary.travellerId)}
+                className="inline-flex items-center gap-1.5 px-4 py-2 bg-teal-700 hover:bg-teal-800 text-white text-xs font-medium rounded-lg cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                Log expense for {activeSummary.name}
+              </button>
+            )}
+          </div>
+        ) : (
+          <>
+            <div className="overflow-x-auto thin-scroll">
+              <table className="w-full text-sm border-collapse">
+                <thead>
+                  <tr className="border-b border-slate-200 bg-slate-50">
+                    <th className="sticky left-0 z-10 bg-slate-50 py-3 px-5 text-left text-xs font-semibold text-slate-600 min-w-[200px] border-r border-slate-200/70">
+                      Expense
+                    </th>
+                    {trip.travellers.map((t) => {
+                      const isFocused = activeTravellerId === t.id;
+                      return (
+                        <th
+                          key={t.id}
+                          className={`py-3 px-4 text-right text-xs font-semibold min-w-[130px] whitespace-nowrap transition-colors ${
+                            isFocused ? 'bg-teal-50 text-teal-900' : 'text-slate-700'
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => setSelectedView(t.id)}
+                            title={`Inspect ${t.name}'s complete expense history`}
+                            className="inline-flex items-center gap-1.5 hover:text-teal-700 hover:underline cursor-pointer"
+                          >
+                            <span
+                              className="w-2.5 h-2.5 rounded-full shrink-0"
+                              style={{ backgroundColor: t.color }}
+                            />
+                            <span>{t.name}</span>
+                          </button>
+                        </th>
+                      );
+                    })}
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {breakdownExpenses.map((exp, idx) => {
+                    const rowBg = idx % 2 === 1 ? 'bg-slate-50/40' : 'bg-white';
+                    const stickyBg = idx % 2 === 1 ? 'bg-slate-50' : 'bg-white';
+                    const catLabel =
+                      EXPENSE_CATEGORIES.find((c) => c.key === exp.category)?.label ??
+                      exp.category;
+                    return (
+                      <tr key={exp.id} className={`${rowBg} hover:bg-slate-50`}>
+                        <td
+                          className={`sticky left-0 z-10 ${stickyBg} py-2.5 px-5 border-r border-slate-200/70`}
+                        >
+                          <p className="font-medium text-slate-900 text-sm">
+                            {exp.title}
+                          </p>
+                          <p className="text-[11px] text-slate-500 mt-0.5">
+                            {catLabel}
+                            {exp.day ? ` · Day ${exp.day}` : ''} · {exp.date}
+                          </p>
+                        </td>
+                        {trip.travellers.map((t) => {
+                          const paidByThis = exp.paidById === t.id;
+                          const isFocused = activeTravellerId === t.id;
+                          return (
+                            <td
+                              key={t.id}
+                              className={`py-2.5 px-4 text-right font-mono tabular-nums whitespace-nowrap ${
+                                paidByThis
+                                  ? 'font-semibold text-teal-800 bg-teal-50/60'
+                                  : isFocused
+                                  ? 'text-slate-400 bg-teal-50/20'
+                                  : 'text-slate-400'
+                              }`}
+                            >
+                              {formatMoney(paidByThis ? exp.amount : 0, trip.currency)}
+                            </td>
+                          );
+                        })}
+                      </tr>
                     );
                   })}
-                </div>
-              </div>
+                </tbody>
+                <tfoot>
+                  <tr className="border-t-2 border-teal-700 bg-teal-50/80">
+                    <td className="sticky left-0 z-10 bg-teal-50 py-3.5 px-5 text-xs font-bold tracking-wide text-slate-900 uppercase border-r border-teal-200/80">
+                      TOTAL SPENT
+                    </td>
+                    {trip.travellers.map((t) => {
+                      const colSum = breakdownTotalsByTraveller[t.id] ?? 0;
+                      return (
+                        <td
+                          key={t.id}
+                          className="py-3.5 px-4 text-right font-mono font-bold text-sm tabular-nums text-slate-900 whitespace-nowrap"
+                        >
+                          {formatMoney(colSum, trip.currency)}
+                        </td>
+                      );
+                    })}
+                  </tr>
+                </tfoot>
+              </table>
+            </div>
 
-              <div>
-                <label className="block text-xs font-medium text-slate-600 mb-1">
-                  Notes (optional)
-                </label>
-                <input
-                  type="text"
-                  value={notes}
-                  onChange={(e) => setNotes(e.target.value)}
-                  placeholder="Receipt note, UPI ref, or breakdown"
-                  className="w-full h-9 px-3 border border-slate-200 rounded-lg text-sm focus:outline-none focus:border-teal-600"
-                />
-              </div>
+            <div className="px-5 py-3 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
+              <span className="tabular-nums">
+                {breakdownExpenses.length} expense
+                {breakdownExpenses.length === 1 ? '' : 's'} · {trip.travellers.length}{' '}
+                traveller{trip.travellers.length === 1 ? '' : 's'}
+              </span>
+              <span className="tabular-nums">
+                Overall group expenditure:{' '}
+                <strong className="font-mono font-bold text-slate-900">
+                  {formatMoney(breakdownGrandTotal, trip.currency)}
+                </strong>
+              </span>
+            </div>
+          </>
+        )}
+      </section>
 
-              <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+      {/* Overall Trip Expense Ledger (All Travellers) */}
+      <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+        <div className="px-5 py-4 border-b border-slate-200 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-base font-bold text-slate-900">
+                Overall trip expense ledger
+              </h3>
+              <p className="text-xs text-slate-500 tabular-nums mt-0.5">
+                Showing {scopedExpenses.length} transaction
+                {scopedExpenses.length === 1 ? '' : 's'} · Total:{' '}
+                <strong className="font-mono text-slate-800">
+                  {formatMoney(filteredSum, trip.currency)}
+                </strong>
+              </p>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+            <div className="sm:col-span-5 relative">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Search description, notes, or payer…"
+                className="w-full h-8 pl-8 pr-2.5 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-800 focus:outline-none focus:border-teal-600"
+              />
+            </div>
+            <select
+              value={categoryFilter}
+              onChange={(e) => setCategoryFilter(e.target.value)}
+              className="sm:col-span-3 h-8 px-2.5 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-800 focus:outline-none focus:border-teal-600"
+            >
+              <option value="all">All categories</option>
+              {EXPENSE_CATEGORIES.map((c) => (
+                <option key={c.key} value={c.key}>
+                  {c.label}
+                </option>
+              ))}
+            </select>
+            <select
+              value={dayFilter}
+              onChange={(e) => setDayFilter(e.target.value)}
+              className="sm:col-span-2 h-8 px-2.5 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-800 focus:outline-none focus:border-teal-600"
+            >
+              <option value="all">All days</option>
+              {Array.from({ length: trip.totalDays }, (_, i) => i + 1).map((d) => (
+                <option key={d} value={String(d)}>
+                  Day {d}
+                </option>
+              ))}
+            </select>
+            <select
+              value={sortBy}
+              onChange={(e) => setSortBy(e.target.value as SortKey)}
+              className="sm:col-span-2 h-8 px-2.5 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-800 focus:outline-none focus:border-teal-600"
+            >
+              <option value="newest">Newest first</option>
+              <option value="oldest">Oldest first</option>
+              <option value="amount_desc">Highest amount</option>
+              <option value="day_asc">Trip day order</option>
+            </select>
+          </div>
+        </div>
+
+        {scopedExpenses.length === 0 ? (
+          <div className="p-10 text-center space-y-3">
+            <p className="text-sm text-slate-500">
+              {trip.expenses.length === 0
+                ? 'No expenses logged yet. Add hotels, FASTag, fuel, food, or tickets to start tracking.'
+                : 'No expenses match your current filters.'}
+            </p>
+            {activeSummary && trip.expenses.length === 0 && (
+              <button
+                type="button"
+                onClick={() => openLogModal(activeSummary.travellerId)}
+                className="inline-flex items-center gap-1.5 px-4 py-2 bg-teal-700 hover:bg-teal-800 text-white text-xs font-medium rounded-lg cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                Log expense for {activeSummary.name}
+              </button>
+            )}
+          </div>
+        ) : (
+          <>
+            {/* Desktop Table */}
+            <div className="hidden md:block overflow-x-auto">
+              <table className="w-full text-sm">
+                <thead>
+                  <tr className="text-left text-xs text-slate-500 border-b border-slate-100 bg-slate-50/70">
+                    <th className="py-2.5 px-5 font-medium">Expense</th>
+                    <th className="py-2.5 px-3 font-medium">Paid by</th>
+                    <th className="py-2.5 px-3 font-medium">Split</th>
+                    <th className="py-2.5 px-3 font-medium text-right">Amount</th>
+                    <th className="py-2.5 px-4 font-medium w-24 text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {scopedExpenses.map((e) => {
+                    const participants = getUniqueParticipants(e);
+                    const expanded = expandedExpenseId === e.id;
+                    const catLabel =
+                      EXPENSE_CATEGORIES.find((c) => c.key === e.category)?.label ??
+                      e.category;
+                    return (
+                      <tr key={e.id} className="hover:bg-slate-50/70 align-top">
+                        <td className="py-3 px-5">
+                          <div className="flex items-center gap-2">
+                            <p className="font-medium text-slate-900">{e.title}</p>
+                            {e.receipt && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setPreviewReceipt({ title: e.title, receipt: e.receipt! })
+                                }
+                                title={`View receipt: ${e.receipt.name}`}
+                                className="inline-flex items-center gap-1 text-[11px] text-teal-700 hover:text-teal-900 bg-teal-50 px-1.5 py-0.5 rounded cursor-pointer"
+                              >
+                                <Paperclip className="w-3 h-3" />
+                                Receipt
+                              </button>
+                            )}
+                          </div>
+                          <p className="text-xs text-slate-500 mt-0.5">
+                            {catLabel}
+                            {e.day ? ` · Day ${e.day}` : ''} · {e.date}
+                          </p>
+                          {e.notes && (
+                            <p className="text-xs text-slate-600 mt-1 italic">
+                              {e.notes}
+                            </p>
+                          )}
+                          {expanded && (
+                            <p className="text-[11px] text-slate-600 mt-1.5 bg-slate-100/80 rounded px-2.5 py-1.5">
+                              <strong className="font-semibold">Shares:</strong>{' '}
+                              {getExpenseBreakdownText(e, nameById, trip.currency)}
+                            </p>
+                          )}
+                        </td>
+                        <td className="py-3 px-3">
+                          <button
+                            type="button"
+                            onClick={() => setSelectedView(e.paidById)}
+                            className="inline-flex items-center gap-1.5 text-slate-800 hover:text-teal-700 font-medium text-xs cursor-pointer"
+                          >
+                            <span
+                              className="w-2 h-2 rounded-full shrink-0"
+                              style={{ backgroundColor: colorById[e.paidById] ?? '#64748B' }}
+                            />
+                            {nameById[e.paidById] ?? 'Unknown'}
+                          </button>
+                        </td>
+                        <td className="py-3 px-3 text-xs text-slate-500">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExpandedExpenseId((curr) => (curr === e.id ? null : e.id))
+                            }
+                            className="capitalize hover:text-teal-700 underline decoration-dotted cursor-pointer"
+                          >
+                            {e.splitMode} · {participants.length}{' '}
+                            {participants.length === 1 ? 'person' : 'people'}
+                          </button>
+                        </td>
+                        <td className="py-3 px-3 text-right font-mono font-semibold tabular-nums text-slate-900">
+                          {formatMoney(e.amount, trip.currency)}
+                        </td>
+                        <td className="py-3 px-4 text-right whitespace-nowrap">
+                          {confirmDeleteId === e.id ? (
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  onDeleteExpense(e.id);
+                                  setConfirmDeleteId(null);
+                                  onNotify(`Deleted "${e.title}"`);
+                                }}
+                                className="px-2 py-1 bg-rose-600 text-white text-[11px] font-medium rounded cursor-pointer"
+                              >
+                                Delete
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteId(null)}
+                                className="px-1.5 py-1 text-slate-500 text-[11px] cursor-pointer"
+                              >
+                                No
+                              </button>
+                            </div>
+                          ) : (
+                            <div className="inline-flex items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() => openEditModal(e)}
+                                aria-label={`Edit ${e.title}`}
+                                className="p-1 text-slate-400 hover:text-teal-700 cursor-pointer"
+                              >
+                                <Pencil className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteId(e.id)}
+                                aria-label={`Delete ${e.title}`}
+                                className="p-1 text-slate-400 hover:text-rose-600 cursor-pointer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+
+            {/* Mobile Card List */}
+            <div className="md:hidden divide-y divide-slate-100">
+              {scopedExpenses.map((e) => {
+                const participants = getUniqueParticipants(e);
+                const catLabel =
+                  EXPENSE_CATEGORIES.find((c) => c.key === e.category)?.label ??
+                  e.category;
+                const expanded = expandedExpenseId === e.id;
+                return (
+                  <div key={e.id} className="p-4 space-y-2">
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="min-w-0">
+                        <p className="font-semibold text-sm text-slate-900 truncate">
+                          {e.title}
+                        </p>
+                        <p className="text-xs text-slate-500 mt-0.5">
+                          {catLabel}
+                          {e.day ? ` · Day ${e.day}` : ''} · {e.date}
+                        </p>
+                      </div>
+                      <p className="font-mono font-bold text-sm tabular-nums text-slate-900 shrink-0">
+                        {formatMoney(e.amount, trip.currency)}
+                      </p>
+                    </div>
+
+                    {e.notes && (
+                      <p className="text-xs text-slate-600 italic">{e.notes}</p>
+                    )}
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setSelectedView(e.paidById)}
+                          className="inline-flex items-center gap-1.5 text-slate-800 font-medium cursor-pointer"
+                        >
+                          <span
+                            className="w-2 h-2 rounded-full"
+                            style={{ backgroundColor: colorById[e.paidById] ?? '#64748B' }}
+                          />
+                          Paid by {nameById[e.paidById] ?? 'Unknown'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExpandedExpenseId((curr) => (curr === e.id ? null : e.id))
+                          }
+                          className="text-slate-500 capitalize underline decoration-dotted cursor-pointer"
+                        >
+                          {e.splitMode} · {participants.length}
+                        </button>
+                        {e.receipt && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setPreviewReceipt({ title: e.title, receipt: e.receipt! })
+                            }
+                            className="inline-flex items-center gap-1 text-teal-700 bg-teal-50 px-1.5 py-0.5 rounded cursor-pointer"
+                          >
+                            <Paperclip className="w-3 h-3" />
+                            Receipt
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="inline-flex items-center gap-3">
+                        <button
+                          type="button"
+                          onClick={() => openEditModal(e)}
+                          className="text-slate-500 hover:text-teal-700 inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <Pencil className="w-3.5 h-3.5" />
+                          Edit
+                        </button>
+                        {confirmDeleteId === e.id ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onDeleteExpense(e.id);
+                              setConfirmDeleteId(null);
+                              onNotify(`Deleted "${e.title}"`);
+                            }}
+                            className="px-2 py-0.5 bg-rose-600 text-white rounded text-[11px] font-medium cursor-pointer"
+                          >
+                            Confirm
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteId(e.id)}
+                            className="text-slate-400 hover:text-rose-600 inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {expanded && (
+                      <p className="text-[11px] text-slate-600 bg-slate-50 border border-slate-200 rounded px-2.5 py-1.5">
+                        <strong className="font-semibold">Shares:</strong>{' '}
+                        {getExpenseBreakdownText(e, nameById, trip.currency)}
+                      </p>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </>
+        )}
+      </section>
+
+      {/* Create / Edit Expense Modal */}
+      <ExpenseFormModal
+        open={modalOpen}
+        trip={trip}
+        initialExpense={editingExpense}
+        defaultPaidById={defaultModalPayer}
+        lockPayer={!editingExpense}
+        onClose={() => {
+          setModalOpen(false);
+          setEditingExpense(null);
+        }}
+        onSave={(payload, editingId) => {
+          if (editingId) {
+            onUpdateExpense(editingId, payload);
+          } else {
+            onAddExpense(payload);
+          }
+        }}
+      />
+
+      {/* Receipt Preview Modal */}
+      {previewReceipt && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/70 backdrop-blur-[2px]"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) setPreviewReceipt(null);
+          }}
+        >
+          <div className="bg-white rounded-2xl shadow-2xl max-w-2xl w-full max-h-[90vh] flex flex-col overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between">
+              <div className="min-w-0">
+                <h3 className="text-sm font-bold text-slate-900 truncate">
+                  Receipt — {previewReceipt.title}
+                </h3>
+                <p className="text-[11px] text-slate-500 truncate">
+                  {previewReceipt.receipt.name}
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <a
+                  href={previewReceipt.receipt.dataUrl}
+                  download={previewReceipt.receipt.name}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-slate-100 hover:bg-slate-200 rounded-lg text-xs font-medium text-slate-800"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  Download
+                </a>
                 <button
                   type="button"
-                  onClick={() => setShowAdd(false)}
-                  className="px-4 py-2 text-xs font-medium text-slate-600 cursor-pointer"
+                  onClick={() => setPreviewReceipt(null)}
+                  className="p-1.5 text-slate-400 hover:text-slate-900 cursor-pointer"
                 >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  className="px-5 py-2 bg-teal-700 hover:bg-teal-800 text-white text-xs font-medium rounded-lg cursor-pointer"
-                >
-                  Save expense
+                  <X className="w-4 h-4" />
                 </button>
               </div>
-            </form>
+            </div>
+            <div className="p-4 overflow-auto flex items-center justify-center bg-slate-50 min-h-[260px]">
+              {previewReceipt.receipt.type.startsWith('image/') ? (
+                <img
+                  src={previewReceipt.receipt.dataUrl}
+                  alt={previewReceipt.receipt.name}
+                  className="max-h-[70vh] w-auto rounded-lg shadow"
+                />
+              ) : (
+                <div className="text-center space-y-3 py-10">
+                  <FileText className="w-10 h-10 text-slate-400 mx-auto" />
+                  <p className="text-sm font-medium text-slate-700">
+                    {previewReceipt.receipt.name}
+                  </p>
+                  <a
+                    href={previewReceipt.receipt.dataUrl}
+                    download={previewReceipt.receipt.name}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 bg-teal-700 text-white text-xs font-medium rounded-lg"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    Download PDF receipt
+                  </a>
+                </div>
+              )}
+            </div>
           </div>
         </div>
       )}

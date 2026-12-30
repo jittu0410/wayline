@@ -82,6 +82,13 @@ export interface ExpenseSplitEntry {
   value: number; // amount (exact), % (percent), or weight (shares); ignored for equal
 }
 
+export interface ExpenseReceipt {
+  name: string;
+  type: string;
+  dataUrl: string;
+  size: number;
+}
+
 export interface Expense {
   id: string;
   title: string;
@@ -95,6 +102,7 @@ export interface Expense {
   participants: string[]; // traveller IDs involved in this expense
   splits: ExpenseSplitEntry[];
   notes?: string;
+  receipt?: ExpenseReceipt;
   createdAt: string;
 }
 
@@ -202,7 +210,7 @@ export interface Trip {
   updatedAt: string;
 }
 
-export type AppTab = 'route' | 'itinerary' | 'expenses' | 'crew' | 'vault';
+export type AppTab = 'route' | 'expenses' | 'crew' | 'vault';
 
 export const CURRENCIES: Array<{ code: string; symbol: string; label: string }> = [
   { code: 'INR', symbol: '₹', label: 'INR — Indian Rupee' },

@@ -9,7 +9,6 @@ import {
 } from 'lucide-react';
 import { CrewTab } from './components/CrewTab';
 import { ExpensesTab } from './components/ExpensesTab';
-import { ItineraryTab } from './components/ItineraryTab';
 import {
   PlaceSearchInput,
   type SelectedPlaceResult,
@@ -45,7 +44,6 @@ const HERO_BANNER = '/src/assets/images/wayline_horizon_banner_1798527043758.jpg
 
 const NAV_ITEMS: Array<{ key: AppTab; label: string }> = [
   { key: 'route', label: 'Route' },
-  { key: 'itinerary', label: 'Itinerary' },
   { key: 'expenses', label: 'Expenses' },
   { key: 'crew', label: 'Crew' },
   { key: 'vault', label: 'Vault' },
@@ -725,6 +723,51 @@ export default function App() {
     }, 'Optimized stop order');
   };
 
+  const handleAddExpense = (exp: Omit<Expense, 'id' | 'createdAt'>) => {
+    const payerName =
+      activeTrip?.travellers.find((tr) => tr.id === exp.paidById)?.name ?? 'traveller';
+    updateActiveTrip(
+      (t) => ({
+        ...t,
+        expenses: [
+          {
+            ...exp,
+            id: uid('exp'),
+            createdAt: new Date().toISOString(),
+          },
+          ...t.expenses,
+        ],
+      }),
+      `Logged expense "${exp.title}" (paid by ${payerName})`
+    );
+    notify(`Saved "${exp.title}" to ${payerName}'s expenses`);
+  };
+
+  const handleUpdateExpense = (id: string, exp: Omit<Expense, 'id' | 'createdAt'>) => {
+    const payerName =
+      activeTrip?.travellers.find((tr) => tr.id === exp.paidById)?.name ?? 'traveller';
+    updateActiveTrip(
+      (t) => ({
+        ...t,
+        expenses: t.expenses.map((existing) =>
+          existing.id === id ? { ...existing, ...exp } : existing
+        ),
+      }),
+      `Updated expense "${exp.title}"`
+    );
+    notify(`Updated "${exp.title}" (${payerName})`);
+  };
+
+  const handleDeleteExpense = (id: string) => {
+    updateActiveTrip(
+      (t) => ({
+        ...t,
+        expenses: t.expenses.filter((e) => e.id !== id),
+      }),
+      'Deleted an expense'
+    );
+  };
+
   const drawerStop =
     activeTrip?.stops.find((s) => s.id === selectedStopDrawerId) ?? null;
 
@@ -909,96 +952,12 @@ export default function App() {
               />
             )}
 
-            {activeTab === 'itinerary' && (
-              <ItineraryTab
-                trip={activeTrip}
-                onAddWaypoint={addWaypoint}
-                onPlaceResolved={handlePlaceResolved}
-                onAddCustomActivity={(day, slot, name, cost, notes) => {
-                  updateActiveTrip(
-                    (t) => ({
-                      ...t,
-                      stops: [
-                        ...t.stops,
-                        {
-                          id: uid('act'),
-                          kind: 'activity',
-                          name,
-                          day,
-                          slot,
-                          order: t.stops.length + 1,
-                          status: 'planned',
-                          estimatedCost: cost,
-                          notes: notes || undefined,
-                        },
-                      ],
-                    }),
-                    `Added activity "${name}" to Day ${day}`
-                  );
-                }}
-                onUpdateStop={updateStop}
-                onDeleteStop={removeStop}
-                onOpenStopDetails={(id) => setSelectedStopDrawerId(id)}
-                onChangeTotalDays={(days) =>
-                  updateActiveTrip((t) => ({
-                    ...t,
-                    totalDays: days,
-                    stops: t.stops.map((s) =>
-                      s.day > days ? { ...s, day: days } : s
-                    ),
-                  }))
-                }
-              />
-            )}
-
             {activeTab === 'expenses' && (
               <ExpensesTab
                 trip={activeTrip}
-                onAddExpense={(exp: Omit<Expense, 'id' | 'createdAt'>) => {
-                  updateActiveTrip(
-                    (t) => ({
-                      ...t,
-                      expenses: [
-                        {
-                          ...exp,
-                          id: uid('exp'),
-                          createdAt: new Date().toISOString(),
-                        },
-                        ...t.expenses,
-                      ],
-                    }),
-                    `Logged expense "${exp.title}"`
-                  );
-                  notify(`Saved "${exp.title}"`);
-                }}
-                onDeleteExpense={(id) =>
-                  updateActiveTrip((t) => ({
-                    ...t,
-                    expenses: t.expenses.filter((e) => e.id !== id),
-                  }))
-                }
-                onRecordSettlement={(fromId, toId, amount, method) => {
-                  updateActiveTrip(
-                    (t) => ({
-                      ...t,
-                      settlements: [
-                        {
-                          id: uid('stl'),
-                          fromId,
-                          toId,
-                          amount,
-                          date: todayIso(),
-                          method,
-                        },
-                        ...t.settlements,
-                      ],
-                    }),
-                    'Recorded settlement transfer'
-                  );
-                }}
-                onUpdateBudget={(totalBudget) =>
-                  updateActiveTrip((t) => ({ ...t, totalBudget }))
-                }
+                onAddExpense={handleAddExpense}
+                onUpdateExpense={handleUpdateExpense}
+                onDeleteExpense={handleDeleteExpense}
                 onNotify={notify}
               />
             )}
@@ -1227,7 +1186,7 @@ export default function App() {
 
         {/* Mobile Bottom Tab Bar (<= 15% mobile height cap) */}
         {activeTrip && (
-          <nav className="md:hidden fixed inset-x-0 bottom-0 z-30 bg-white border-t border-slate-200 grid grid-cols-5 h-14 no-print">
+          <nav className="md:hidden fixed inset-x-0 bottom-0 z-30 bg-white border-t border-slate-200 grid grid-cols-4 h-14 no-print">
             {NAV_ITEMS.map((item) => {
               const active = activeTab === item.key;
               return (
